@@ -1,0 +1,59 @@
+name: Wisecow delivery
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.publish.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          python3 -m unittest discover -s tests -v
+          kubectl kustomize k8s > /dev/null
+          docker build -t wisecow:local .
+          docker run -d --read-only --cap-drop ALL -p 127.0.0.1:4499:4499 wisecow:local
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:4499/ | grep -F '(oo)'
+      - id: publish
+        if: github.event_name != 'pull_request'
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA"
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag wisecow:local "$image"
+          docker push "$image"
+          echo "image=$(docker inspect --format '{{index .RepoDigests 0}}' "$image")" >> "$GITHUB_OUTPUT"
+  deploy:
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.DEPLOY_ENABLED == 'true'
+    environment: production
+    runs-on: ubuntu-latest
+    concurrency: wisecow-production
+    env:
+      IMAGE: ${{ needs.build.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Deploy and verify HTTPS
+        env:
+          CONFIG: ${{ secrets.KUBE_CONFIG_B64 }}
+        run: |
+          umask 077
+          export KUBECONFIG="$RUNNER_TEMP/cluster"
+          trap 'rm -f "$KUBECONFIG"' EXIT
+          printf '%s' "$CONFIG" | base64 -d > "$KUBECONFIG"
+          [[ "$IMAGE" == ghcr.io/*@sha256:* ]]
+          kubectl kustomize k8s | sed "s|image: wisecow:local|image: $IMAGE|" > rendered.yaml
+          grep -F "image: $IMAGE" rendered.yaml
+          kubectl apply -f rendered.yaml
+          kubectl -n wisecow rollout status deployment/wisecow --timeout=180s
+          host=$(kubectl -n wisecow get ingress wisecow -o jsonpath='{.spec.rules[0].host}')
+          curl -fsS --retry 6 --retry-all-errors --max-time 10 "https://$host/" | grep -F '(oo)'
